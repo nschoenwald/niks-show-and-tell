@@ -2,6 +2,8 @@
 
 ![Foundry v13+](https://img.shields.io/badge/foundry-v13%2B-orange)
 ![Latest Release](https://img.shields.io/badge/release-v14.13.1-blue)
+[![Latest Downloads](https://img.shields.io/github/downloads/nschoenwald/niks-show-and-tell/latest/module.zip?label=latest%20downloads)](https://github.com/nschoenwald/niks-show-and-tell/releases/latest)
+[![Total Downloads](https://img.shields.io/github/downloads/nschoenwald/niks-show-and-tell/module.zip?label=total%20downloads)](https://github.com/nschoenwald/niks-show-and-tell/releases)
 
 **Nik's Show & Tell** is a module for Foundry VTT that makes sharing images with your players seamless and effortless. Whether it's a handout in a journal, a random image from the web, or a file on your computer, sharing it is just a click or a paste away.
 
