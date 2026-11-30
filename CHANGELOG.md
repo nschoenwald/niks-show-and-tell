@@ -1,5 +1,9 @@
 # Changelog
 
+## 14.17.1
+
+- Verified with Foundry 14.371. Nothing else changes.
+
 ## 14.17.0
 
 - The module is now available in French, reviewed by Kameleau. Thank you!
