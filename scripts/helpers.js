@@ -29,8 +29,14 @@ export const log = {
     error: (...args) => console.error(LOG_PREFIX, ...args)
 };
 
-/** An error whose message is already localized and can be shown to the user as-is. */
-export class UserFacingError extends Error {}
+/** An error with a localized message that can be shown to the user as-is. */
+export class UserFacingError extends Error {
+    /** @param {string} key  Localization key without the module prefix */
+    constructor(key) {
+        super(localize(key));
+        this.key = key;
+    }
+}
 
 /**
  * Show an error to the user: the message of a UserFacingError, otherwise the given fallback

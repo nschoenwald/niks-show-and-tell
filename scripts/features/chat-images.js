@@ -1,7 +1,8 @@
 import { MODULE_ID } from "../constants.js";
 import { canUserShare } from "../helpers.js";
-import { EMBEDDABLE_IMAGE_URLS } from "../image/formats.js";
+import { findImageUrls } from "../image/formats.js";
 import { normalizeSrc } from "../image/urls.js";
+import { forEachWindow, isElement, openImagePopout } from "../windows.js";
 
 /** Class of the <figure> around a shared image. */
 const SHARED_CLASS = `${MODULE_ID}-image`;
@@ -16,20 +17,19 @@ const CLICKABLE_IMAGES = `.${SHARED_CLASS} img, img.${EMBED_CLASS}, img.${LEGACY
 /** Text inside these elements is left alone when embedding image URLs. */
 const NO_EMBED_INSIDE = "code, pre, textarea, script, style";
 
-const EMBEDDABLE_TEST = new RegExp(EMBEDDABLE_IMAGE_URLS.source, "i");
-
 export const ChatImages = {
     init() {
         Hooks.on("preCreateChatMessage", onPreCreateChatMessage);
-        Hooks.on("renderChatMessageHTML", onRenderChatMessage);
+    },
 
-        // Delegated, so it covers the sidebar, popped-out chat and chat notifications alike
-        document.addEventListener("click", (event) => {
-            const img = event.target instanceof Element ? event.target.closest(CLICKABLE_IMAGES) : null;
+    /** Delegated, so it covers the sidebar, popped-out chat and chat notifications alike. */
+    activateListeners() {
+        forEachWindow((win) => win.document.addEventListener("click", (event) => {
+            const img = isElement(event.target) ? event.target.closest(CLICKABLE_IMAGES) : null;
             if (!img?.closest(".chat-message")) return;
             const src = img.getAttribute("src");
-            if (src) new foundry.applications.apps.ImagePopout({ src, window: { title: img.alt || "" } }).render({ force: true });
-        });
+            if (src) openImagePopout(src, img.alt || "", win);
+        }));
     }
 };
 
@@ -54,23 +54,12 @@ export function buildMessageContent(src, caption = "") {
     return figure.outerHTML;
 }
 
-/**
- * Defer loading and decoding of shared images until they scroll into view, so a chat log with
- * many (possibly animated) images doesn't download them all at once. Set at render time because
- * Foundry's HTML sanitizer strips these attributes from stored message content.
- */
-function onRenderChatMessage(_message, html) {
-    for (const img of html.querySelectorAll?.(CLICKABLE_IMAGES) ?? []) {
-        img.loading = "lazy";
-        img.decoding = "async";
-    }
-}
-
 /** Embed image URLs typed or pasted into a chat message as images. */
-function onPreCreateChatMessage(message, data) {
-    if (data.flags?.[MODULE_ID] || !canUserShare()) return;
-    const content = data.content;
-    if (!content || !EMBEDDABLE_TEST.test(content)) return;
+function onPreCreateChatMessage(message) {
+    if (message.flags?.[MODULE_ID] || !canUserShare()) return;
+    // The message's current content, not the creation data: another module may have changed it already
+    const { content } = message;
+    if (!content || !findImageUrls(content).length) return;
     const embedded = embedImageUrls(content);
     if (embedded !== null) message.updateSource({ content: embedded });
 }
@@ -94,13 +83,13 @@ export function embedImageUrls(html) {
     for (const node of textNodes) {
         const parts = [];
         let end = 0;
-        for (const match of node.data.matchAll(EMBEDDABLE_IMAGE_URLS)) {
+        for (const { index, url } of findImageUrls(node.data)) {
             const img = document.createElement("img");
             img.className = EMBED_CLASS;
-            img.setAttribute("src", normalizeSrc(match[0]));
+            img.setAttribute("src", normalizeSrc(url));
             img.alt = "";
-            parts.push(node.data.slice(end, match.index), img);
-            end = match.index + match[0].length;
+            parts.push(node.data.slice(end, index), img);
+            end = index + url.length;
         }
         if (!parts.length) continue;
         parts.push(node.data.slice(end));

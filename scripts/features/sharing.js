@@ -2,9 +2,9 @@ import { HOOKS, MODULE_ID } from "../constants.js";
 import { fileToDataUrl, localize, log } from "../helpers.js";
 import { isLocalOnlyUrl, normalizeSrc, serverPath } from "../image/urls.js";
 import { setSetting, SETTINGS } from "../settings.js";
+import { Uploads } from "../uploads/uploads.js";
 import { buildMessageContent } from "./chat-images.js";
 import { ShareDialog } from "./share-dialog.js";
-import { Uploads } from "./uploads.js";
 
 /**
  * The entry points for sharing an image to chat, used by the image menu, paste and drop.
@@ -15,13 +15,12 @@ export const Sharing = {
      * Opens the share dialog.
      * Images that only exist in this browser (data:/blob:) are uploaded first.
      * @param {string} src
-     * @param {object} [options]
-     * @param {string} [options.caption]
+     * @param {Window} [view]  The window to open the dialog in
      */
-    async shareImage(src, { caption = "" } = {}) {
-        if (isLocalOnlyUrl(src)) return this.shareNewImage({ url: src });
+    async shareImage(src, view) {
+        if (isLocalOnlyUrl(src)) return this.shareNewImage({ url: src }, view);
         const path = normalizeSrc(src);
-        ShareDialog.open({ previewUrl: path, caption, resolvePath: () => path });
+        ShareDialog.open({ previewUrl: path, resolvePath: () => path }, view);
     },
 
     /**
@@ -30,8 +29,9 @@ export const Sharing = {
      * @param {object} source
      * @param {File} [source.file]  An in-memory image file
      * @param {string} [source.url] A server path, web URL, data: or blob: URL
+     * @param {Window} [view]  The window to open the dialog in
      */
-    async shareNewImage({ file, url } = {}) {
+    async shareNewImage({ file, url } = {}, view) {
         // Other modules may take over the image. Encoding a file is costly, so it only happens
         // when a handler is registered.
         if (Hooks.events[HOOKS.PASTE_IMAGE]?.length) {
@@ -53,19 +53,20 @@ export const Sharing = {
         ShareDialog.open({
             previewUrl,
             needsUpload: !existingPath,
-            resolvePath: async () => path ??= await Uploads.upload({ file, url }),
+            resolvePath: async (signal) => path ??= await Uploads.upload({ file, url }, { signal }),
             onClose: () => file && URL.revokeObjectURL(previewUrl)
-        });
+        }, view);
     },
 
     /**
      * Choose who to show an image to, then pop it up on their screens. GM only.
      * @param {string} src     Server path or web URL
-     * @param {string} title   Window title of the popout
+     * @param {string} title   Suggested window title of the popout
+     * @param {Window} [view]  The window to open the dialog in
      */
-    showImage(src, title) {
+    showImage(src, title, view) {
         const path = normalizeSrc(src);
-        ShareDialog.open({ mode: "show", previewUrl: path, imageTitle: title, resolvePath: () => path });
+        ShareDialog.open({ mode: "show", previewUrl: path, imageTitle: title, resolvePath: () => path }, view);
     },
 
     /**
@@ -76,7 +77,7 @@ export const Sharing = {
      * @param {string} [options.caption]
      * @param {string[]} [options.users]  User IDs; everyone when omitted
      */
-    show(path, { title, caption, users } = {}) {
+    show(path, { title = "", caption, users } = {}) {
         foundry.documents.collections.Journal.showImage(normalizeSrc(path), { title, caption, users: users ?? [] });
         // Preselect the same users next time
         if (users) setSetting(SETTINGS.LAST_SHOW_TARGETS, users);

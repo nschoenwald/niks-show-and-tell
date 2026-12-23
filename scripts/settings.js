@@ -1,4 +1,5 @@
 import { DEFAULT_UPLOAD_FOLDER, I18N_PREFIX, MODULE_ID } from "./constants.js";
+import { allWindows } from "./windows.js";
 
 export const SETTINGS = {
     UPLOAD_LOCATION: "uploadLocation",
@@ -69,6 +70,18 @@ const DEFINITIONS = {
     [SETTINGS.LAST_SHOW_TARGETS]: { scope: "client", type: Array, default: [], config: false }
 };
 
+/** Functions to call when a setting changes, by key. */
+const changeListeners = new Map();
+
+/**
+ * Call a function whenever a setting changes, whoever changed it.
+ * @param {string} key  One of SETTINGS
+ * @param {(value: any, userId?: string) => void} listener  userId is only given for world settings
+ */
+export function onSettingChange(key, listener) {
+    changeListeners.set(key, [...(changeListeners.get(key) ?? []), listener]);
+}
+
 /** Cached setting values, kept current by each setting's onChange handler. */
 const cache = new Map();
 
@@ -108,9 +121,10 @@ export function registerSettings() {
             ...(config && { name: `${prefix}.Name`, hint: `${prefix}.Hint` }),
             ...(labels && { choices: labels }),
             // onChange fires on every client, including when another user changes a world setting
-            onChange: (value) => {
+            onChange: (value, _options, userId) => {
                 cache.set(key, value);
                 onChange?.(value);
+                for (const listener of changeListeners.get(key) ?? []) listener(value, userId);
             }
         });
     }
@@ -155,5 +169,6 @@ function decorateSettingsConfig(application, element) {
  */
 export function applyChatImageMaxHeight(value = getSetting(SETTINGS.CHAT_IMAGE_MAX_HEIGHT)) {
     const height = Number(value) > 0 ? `${Number(value)}px` : "none";
-    document.documentElement.style.setProperty(`--${MODULE_ID}-chat-image-max-height`, height);
+    // Windows detached later copy the main window's root styles
+    for (const win of allWindows()) win.document.documentElement.style.setProperty(`--${MODULE_ID}-chat-image-max-height`, height);
 }

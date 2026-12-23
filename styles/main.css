@@ -97,6 +97,13 @@ body.theme-light .niks-show-and-tell-menu {
     background: var(--nst-preview-background);
 }
 
+.niks-show-and-tell-share-dialog .share-title {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    align-items: center;
+    gap: 0.5rem;
+}
+
 .niks-show-and-tell-share-dialog .share-recipients {
     margin: 0;
     padding: 0.5rem;

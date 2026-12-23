@@ -46,18 +46,42 @@ function imageUrlRegex(extensions, flags) {
     return new RegExp(String.raw`https?:\/\/[^\s"'<>?#]+\.(?:${ext})` + query + end, flags);
 }
 
-/** Image URLs inside chat text that are embedded as images (global, for String#matchAll). */
-export const EMBEDDABLE_IMAGE_URLS = imageUrlRegex(IMAGE_FORMATS.filter((f) => f.embed).flatMap((f) => f.ext), "gi");
+/** Image URLs inside chat text that are embedded as images. */
+const EMBEDDABLE_IMAGE_URLS = imageUrlRegex(IMAGE_FORMATS.filter((f) => f.embed).flatMap((f) => f.ext), "gi");
 
 /** A string that is exactly one image URL of any known format. */
 const SINGLE_IMAGE_URL = new RegExp(`^${imageUrlRegex(IMAGE_FORMATS.flatMap((f) => f.ext), "").source}$`, "i");
+
+/**
+ * Whether a URL ending in an image extension is a web page about the image: wiki pages such as
+ * "/wiki/File:Map.png" (the namespace differs by language, the colon doesn't) and files viewed on GitHub.
+ * @param {string} url
+ * @returns {boolean}
+ */
+function isImagePage(url) {
+    const [, host, path, query = ""] = /^https?:\/\/([^/?#]*)([^?#]*)(?:\?([^#]*))?/i.exec(url) ?? [];
+    if (path === undefined) return false;
+    if (/(^|\.)github\.com$/i.test(host)) return /^\/[^/]+\/[^/]+\/blob\//.test(path) && !/(^|&)raw=/.test(query);
+    return /:|%3A/i.test(path.split("/").pop());
+}
 
 /**
  * @param {string} text
  * @returns {boolean}  Whether the text is a single image URL
  */
 export function isImageUrl(text) {
-    return SINGLE_IMAGE_URL.test(text?.trim() ?? "");
+    const url = text?.trim() ?? "";
+    return SINGLE_IMAGE_URL.test(url) && !isImagePage(url);
+}
+
+/**
+ * Find the image URLs in a piece of text that are embedded as images.
+ * @param {string} text
+ * @returns {{index: number, url: string}[]}
+ */
+export function findImageUrls(text) {
+    return Array.from(text.matchAll(EMBEDDABLE_IMAGE_URLS), (match) => ({ index: match.index, url: match[0] }))
+        .filter(({ url }) => !isImagePage(url));
 }
 
 /**

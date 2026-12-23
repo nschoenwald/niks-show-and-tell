@@ -1,9 +1,10 @@
-import { HOOKS, MODULE_ID } from "../constants.js";
+import { HOOKS, I18N_PREFIX, MODULE_ID } from "../constants.js";
 import { canUserShare, localize, log } from "../helpers.js";
 import { extFromMime, isAnimated } from "../image/formats.js";
 import { fetchImageBlob, reencodeBlob } from "../image/processing.js";
 import { absoluteUrl, fileNameFromUrl, isLocalOnlyUrl, normalizeSrc, withExtension } from "../image/urls.js";
 import { getSetting, SETTINGS } from "../settings.js";
+import { forEachWindow, isImageElement, openImagePopout } from "../windows.js";
 import { Sharing } from "./sharing.js";
 
 /**
@@ -23,7 +24,36 @@ export const ImageMenu = {
     /** @type {HTMLElement|null} */
     element: null,
 
+    /** The last right-click, for the chat message menu: its entries only learn about the message, not the image. */
+    lastClick: { img: null, shiftKey: false },
+
     init() {
+        forEachWindow((win) => this.activateListeners(win));
+    },
+
+    /**
+     * Foundry's menu for chat messages claims every right-click on a message. Add an entry to it that opens
+     * the image menu. Must be registered before the chat log first renders.
+     */
+    initChatEntry() {
+        Hooks.on("getChatMessageContextOptions", (_app, entries) => entries.push({
+            label: `${I18N_PREFIX}.Menu.ImageOptions`,
+            icon: "fa-solid fa-image",
+            visible: (li) => {
+                const { img, shiftKey } = this.lastClick;
+                return !!img && li.contains(img) && canUserShare() && isAllowedByMode(img, shiftKey);
+            },
+            onClick: (event) => this.open(this.lastClick.img, event)
+        }));
+    },
+
+    /** @param {Window} win */
+    activateListeners(win) {
+        const { document } = win;
+        document.addEventListener("contextmenu", ({ target, shiftKey }) => {
+            this.lastClick = { img: isImageElement(target) ? target : null, shiftKey };
+        }, { capture: true });
+
         // Bound to <body> rather than document: Foundry prevents the default of every contextmenu
         // event at document level, so only a body listener can tell whether an inner context menu
         // (Foundry or system) already claimed the click.
@@ -34,21 +64,25 @@ export const ImageMenu = {
         };
         document.addEventListener("pointerdown", closeOutside, { capture: true });
         document.addEventListener("wheel", closeOutside, { capture: true, passive: true });
-        window.addEventListener("blur", () => this.close());
-        window.addEventListener("resize", () => this.close());
+        // Only the menu's own window: opening it in a detached window takes the focus from the main one
+        const closeHere = () => {
+            if (this.element?.ownerDocument === document) this.close();
+        };
+        win.addEventListener("blur", closeHere);
+        win.addEventListener("resize", closeHere);
     },
 
     /** @param {MouseEvent} event */
     onContextMenu(event) {
         const img = event.target;
         // Another context menu is opening, or right-click on something else
-        if (!(img instanceof HTMLImageElement) || !this.shouldOpenFor(img, event)) return this.close();
+        if (!isImageElement(img) || !this.shouldOpenFor(img, event)) return this.close();
         event.preventDefault();
         this.open(img, event);
     },
 
     /**
-     * Whether the menu opens for a right-clicked image, given the "Image Right-Click Menu" setting.
+     * Whether the menu opens for a right-clicked image.
      * @param {HTMLImageElement} img
      * @param {MouseEvent} event
      * @returns {boolean}
@@ -59,23 +93,20 @@ export const ImageMenu = {
         if (img.closest("#token-hud, #sidebar, button")) return false;
         // A Foundry or system context menu (e.g. an item row on a sheet) already handled the click
         if (event.defaultPrevented) return false;
-        switch (getSetting(SETTINGS.CONTEXT_MENU_MODE)) {
-            case "off": return false;
-            case "shift": return event.shiftKey;
-            case "noSheets": return !isInActorOrItemSheet(img);
-            default: return true;
-        }
+        return isAllowedByMode(img, event.shiftKey);
     },
 
     /**
      * @param {HTMLImageElement} img
-     * @param {MouseEvent} event  The right-click
+     * @param {MouseEvent} event  The click that opens the menu, which gives its position
      */
     open(img, event) {
         this.close();
         const src = normalizeSrc(img.currentSrc || img.getAttribute("src"));
         if (!src) return;
         Hooks.callAll(HOOKS.MENU_OPEN, src);
+        const document = img.ownerDocument;
+        const view = document.defaultView;
 
         const menu = document.createElement("nav");
         menu.className = `${MODULE_ID}-menu`;
@@ -84,8 +115,8 @@ export const ImageMenu = {
         list.setAttribute("role", "menu");
         menu.append(list);
 
-        for (const entry of entriesFor(src, img)) {
-            const item = renderEntry(entry);
+        for (const entry of entriesFor(src, img, view)) {
+            const item = renderEntry(entry, document);
             if (!item) continue;
             item.addEventListener("click", () => {
                 this.close();
@@ -105,8 +136,8 @@ export const ImageMenu = {
         document.body.append(menu);
         this.element = menu;
         const { width, height } = menu.getBoundingClientRect();
-        menu.style.left = `${Math.max(0, Math.min(event.clientX, window.innerWidth - width - 4))}px`;
-        menu.style.top = `${Math.max(0, Math.min(event.clientY, window.innerHeight - height - 4))}px`;
+        menu.style.left = `${Math.max(0, Math.min(event.clientX, view.innerWidth - width - 4))}px`;
+        menu.style.top = `${Math.max(0, Math.min(event.clientY, view.innerHeight - height - 4))}px`;
         menu.style.visibility = "";
         list.querySelector("[role=menuitem]")?.focus({ preventScroll: true });
     },
@@ -116,6 +147,21 @@ export const ImageMenu = {
         this.element = null;
     }
 };
+
+/**
+ * Whether the "Image Right-Click Menu" setting allows the menu for an image.
+ * @param {HTMLImageElement} img
+ * @param {boolean} shiftKey
+ * @returns {boolean}
+ */
+function isAllowedByMode(img, shiftKey) {
+    switch (getSetting(SETTINGS.CONTEXT_MENU_MODE)) {
+        case "off": return false;
+        case "shift": return shiftKey;
+        case "noSheets": return !isInActorOrItemSheet(img);
+        default: return true;
+    }
+}
 
 /**
  * Whether an element is inside an Actor or Item sheet. Checked through the owning application's
@@ -133,9 +179,10 @@ function isInActorOrItemSheet(el) {
 
 /**
  * @param {ImageMenuEntry} entry
+ * @param {Document} document  Of the window the menu opens in
  * @returns {HTMLLIElement|null}
  */
-function renderEntry(entry) {
+function renderEntry(entry, document) {
     const label = entry.label ?? entry.name;
     if (!label || typeof entry.callback !== "function") return null;
     const item = document.createElement("li");
@@ -165,7 +212,7 @@ function iconClasses(icon) {
 /** Arrow keys move between entries, Enter/Space choose one, Escape closes the menu. */
 function onMenuKeydown(event, menu) {
     const items = Array.from(menu.element?.querySelectorAll("[role=menuitem]") ?? []);
-    const index = items.indexOf(document.activeElement);
+    const index = items.indexOf(event.currentTarget.ownerDocument.activeElement);
     switch (event.key) {
         case "ArrowDown": items[(index + 1) % items.length]?.focus(); break;
         case "ArrowUp": items[(index - 1 + items.length) % items.length]?.focus(); break;
@@ -183,20 +230,21 @@ function onMenuKeydown(event, menu) {
  * niksShowAndTellGetMenuButtons hook.
  * @param {string} src
  * @param {HTMLImageElement} img
+ * @param {Window} view  The image's window
  * @returns {ImageMenuEntry[]}
  */
-function entriesFor(src, img) {
+function entriesFor(src, img, view) {
     const localOnly = isLocalOnlyUrl(src);
     const entries = [
-        { id: "view", label: localize("Menu.View"), icon: "fa-solid fa-magnifying-glass-plus", callback: () => viewImage(src, img) },
+        { id: "view", label: localize("Menu.View"), icon: "fa-solid fa-magnifying-glass-plus", callback: () => openImagePopout(src, imageTitle(src, img), view) },
         // GM-only, like the "Show Players" button of Foundry's own image popout. data:/blob: images
         // only exist in this browser, so other users couldn't load them.
         (game.user.isGM && !localOnly) && {
-            id: "showPlayers", label: localize("Menu.ShowPlayers"), icon: "fa-solid fa-display", callback: () => Sharing.showImage(src, imageTitle(src, img))
+            id: "showPlayers", label: localize("Menu.ShowPlayers"), icon: "fa-solid fa-display", callback: () => Sharing.showImage(src, imageTitle(src, img), view)
         },
-        { id: "postToChat", label: localize("Menu.PostToChat"), icon: "fa-solid fa-comment", callback: () => Sharing.shareImage(src) },
+        { id: "postToChat", label: localize("Menu.PostToChat"), icon: "fa-solid fa-comment", callback: () => Sharing.shareImage(src, view) },
         { id: "copyLink", label: localize("Menu.CopyLink"), icon: "fa-solid fa-link", callback: () => copyLink(src) },
-        { id: "copyImage", label: localize("Menu.CopyImage"), icon: "fa-solid fa-copy", callback: () => copyImage(src) },
+        { id: "copyImage", label: localize("Menu.CopyImage"), icon: "fa-solid fa-copy", callback: () => copyImage(src, view) },
         { id: "download", label: localize("Menu.Download"), icon: "fa-solid fa-download", callback: () => downloadImage(src) }
     ].filter(Boolean);
     Hooks.callAll(HOOKS.MENU_BUTTONS, entries, src);
@@ -212,10 +260,6 @@ function imageTitle(src, img) {
     return img?.alt || img?.title || fileNameFromUrl(src).replace(/\.[^.]+$/, "");
 }
 
-function viewImage(src, img) {
-    new foundry.applications.apps.ImagePopout({ src, window: { title: imageTitle(src, img) } }).render({ force: true });
-}
-
 /**
  * @param {string} src
  * @param {string} [messageKey]  Notification shown afterwards
@@ -229,8 +273,11 @@ function copyLink(src, messageKey = "Notifications.LinkCopied", level = "info") 
 /**
  * Copy the image to the system clipboard as PNG, the only image type browsers write there.
  * Falls back to copying the link when that is impossible or would lose an animation.
+ * @param {string} src
+ * @param {Window} view  The focused window: browsers refuse clipboard access from any other
  */
-async function copyImage(src) {
+async function copyImage(src, view) {
+    const { navigator, ClipboardItem } = view;
     // Writing images needs a secure context (HTTPS or localhost) and ClipboardItem support
     if (!navigator.clipboard?.write) return copyLink(src, "Notifications.LinkCopiedNoHttps", "warn");
     if (typeof ClipboardItem === "undefined" || ClipboardItem.supports?.("image/png") === false) {

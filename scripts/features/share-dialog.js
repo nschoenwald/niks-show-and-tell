@@ -1,6 +1,7 @@
 import { MODULE_ID, TEMPLATES } from "../constants.js";
-import { localize, notifyError } from "../helpers.js";
+import { localize, log, notifyError } from "../helpers.js";
 import { getSetting, SETTINGS } from "../settings.js";
+import { renderOptionsFor } from "../windows.js";
 import { Sharing } from "./sharing.js";
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
@@ -10,7 +11,8 @@ const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
  * ("Post Publicly" / "Whisper"); in "show" mode it pops the image up on users' screens
  * ("Show to Everyone" / "Show to Selected").
  *
- * The dialog stays open until the image is posted, so a failed upload can be retried.
+ * The dialog stays open until the image is posted, so a failed upload can be retried. Closing it
+ * cancels a share that is still uploading.
  * Only one share dialog is open at a time.
  */
 export class ShareDialog extends HandlebarsApplicationMixin(ApplicationV2) {
@@ -20,12 +22,12 @@ export class ShareDialog extends HandlebarsApplicationMixin(ApplicationV2) {
     /**
      * @param {object} config
      * @param {string} config.previewUrl  Shown in the preview (may be a blob: URL)
-     * @param {() => string|Promise<string>} config.resolvePath  Returns the path to post; may upload
+     * @param {(signal: AbortSignal) => string|Promise<string>} config.resolvePath  Returns the path to post; may upload
      * @param {string} [config.caption]   Initial caption
      * @param {boolean} [config.needsUpload]  The image is uploaded when it is shared
      * @param {Function} [config.onClose]  Called once when the dialog closes
      * @param {"post"|"show"} [config.mode]  Post to chat, or show in a popout
-     * @param {string} [config.imageTitle]  Popout window title in "show" mode
+     * @param {string} [config.imageTitle]  Initial popout window title in "show" mode
      * @param {object} [options]  ApplicationV2 options
      */
     constructor({ previewUrl, resolvePath, caption = "", needsUpload = false, onClose, mode = "post", imageTitle = "" }, options = {}) {
@@ -47,6 +49,8 @@ export class ShareDialog extends HandlebarsApplicationMixin(ApplicationV2) {
     #mode;
     #imageTitle;
     #busy = false;
+    /** Aborted when the dialog closes. */
+    #closed = new AbortController();
     /** Recipients ticked before a re-render; null until the first re-render, then the saved selection is used. */
     #selected = null;
     /** Hook ID of the userConnected listener in "show" mode. */
@@ -68,13 +72,14 @@ export class ShareDialog extends HandlebarsApplicationMixin(ApplicationV2) {
     /**
      * Open a share dialog, closing the one already open.
      * @param {object} config  See the constructor
+     * @param {Window} [view]  The window to open the dialog in
      * @returns {ShareDialog}
      */
-    static open(config) {
+    static open(config, view) {
         ShareDialog.#current?.close();
         const dialog = new ShareDialog(config);
         ShareDialog.#current = dialog;
-        dialog.render({ force: true });
+        dialog.render(renderOptionsFor(view));
         return dialog;
     }
 
@@ -119,6 +124,8 @@ export class ShareDialog extends HandlebarsApplicationMixin(ApplicationV2) {
         return Object.assign(context, {
             previewUrl: this.#previewUrl,
             caption: this.#caption,
+            show,
+            imageTitle: this.#imageTitle,
             recipientsLabel: localize(show ? "ShareDialog.ShowRecipients" : "ShareDialog.Recipients"),
             emptyLabel: localize(show ? "ShareDialog.NoConnectedUsers" : "ShareDialog.NoOtherUsers"),
             users,
@@ -139,15 +146,22 @@ export class ShareDialog extends HandlebarsApplicationMixin(ApplicationV2) {
     }
 
     /**
-     * Re-render the recipient list when a user connects or disconnects, keeping the caption and the ticked users.
+     * Re-render the recipient list when a user connects or disconnects, keeping the texts and the ticked users.
      * Skipped while the image is being shown, so the busy state isn't reset.
      */
     #refreshRecipients() {
         if (this.#busy || !this.rendered) return;
         const form = this.element;
         this.#caption = form.elements.caption?.value ?? this.#caption;
+        this.#imageTitle = form.elements.imageTitle?.value ?? this.#imageTitle;
         this.#selected = new Set(Array.from(form.querySelectorAll("input[data-recipient]:checked"), (box) => box.dataset.recipient));
         this.render();
+    }
+
+    /** @override */
+    async _preClose(options) {
+        await super._preClose(options);
+        this.#closed.abort();
     }
 
     /** @override */
@@ -183,7 +197,9 @@ export class ShareDialog extends HandlebarsApplicationMixin(ApplicationV2) {
     static async #onSubmit(event, form) {
         if (this.#busy) return;
         const caption = form.elements.caption?.value.trim() ?? "";
+        const title = form.elements.imageTitle?.value.trim() ?? "";
         const show = this.#mode === "show";
+        const { signal } = this.#closed;
         let users;
         if (event.submitter?.value === "selected") {
             users = Array.from(form.querySelectorAll("input[data-recipient]:checked"), (box) => box.dataset.recipient);
@@ -194,13 +210,16 @@ export class ShareDialog extends HandlebarsApplicationMixin(ApplicationV2) {
         this.#setBusy(true, event.submitter);
         let path;
         try {
-            path = await this.#resolvePath();
+            path = await this.#resolvePath(signal);
         } catch (err) {
+            if (signal.aborted) return log.debug("Share cancelled:", err.message);
             this.#setBusy(false);
             return notifyError(err, "Notifications.UploadFailed");
         }
+        // Closed during the upload: don't post an image the user no longer wants to share
+        if (signal.aborted) return log.debug("Share cancelled after the upload:", path);
         try {
-            if (show) Sharing.show(path, { title: this.#imageTitle, caption, users });
+            if (show) Sharing.show(path, { title, caption, users });
             else await Sharing.post(path, caption, users);
         } catch (err) {
             this.#setBusy(false);
@@ -218,6 +237,8 @@ export class ShareDialog extends HandlebarsApplicationMixin(ApplicationV2) {
     #setBusy(busy, button) {
         this.#busy = busy;
         const form = this.element;
+        // Closed in the meantime
+        if (!form) return;
         for (const el of form.querySelectorAll("button")) el.disabled = busy;
         const status = form.querySelector(".share-status");
         status.hidden = !(busy && this.#needsUpload);

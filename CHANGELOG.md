@@ -1,5 +1,24 @@
 # Changelog
 
+## 14.18.0
+
+- **Requires Foundry 14.371 or newer.** Foundry V13 is no longer supported.
+- Fixed the chat not scrolling to new messages when shared images further up hadn't loaded yet.
+- Fixed pasting text that contains an image, such as a paragraph from a website or cells from a spreadsheet: the text is now pasted instead of only the image being shared.
+- Fixed dragging an item by its icon into the chat input: it creates the item link again instead of sharing the icon.
+- Closing the share dialog during an upload now cancels the share. Before, the image was still posted.
+- Fixed uploads failing for players when the upload folder, or their user or month subfolder, didn't exist yet. A connected GM's client now creates it.
+- The image menu is now available for images in chat: right-click the message and choose **Image Options**.
+- The image menu, pasting, dropping and clicking chat images now also work in detached windows.
+- **Show to Players** has a new field for the window title, so a file name doesn't give anything away.
+- Images shared by link are now compressed like pasted ones.
+- Links to web pages about an image, such as Wikipedia's "File:" pages, are no longer turned into broken images.
+- **Copy Image** now works for SVG images.
+- Picking a top-level folder as **Upload Location** now uses that folder instead of one with the same name in the world folder. To type one yourself, start it with a slash, e.g. `/uploads`.
+- Image formats that Foundry or browsers can't show are converted, or refused with a clear message.
+- Downloads from slow websites now stop after a minute instead of blocking the dialog.
+- Uploaded images can no longer replace another image with the same name.
+
 ## 14.17.1
 
 - Verified with Foundry 14.371. Nothing else changes.

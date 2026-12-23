@@ -1,11 +1,13 @@
 import { MODULE_ID } from "../constants.js";
 import { canUserShare, localize, log } from "../helpers.js";
-import { extFromMime, formatForPath, isAnimated, isImageUrl } from "../image/formats.js";
-import { fetchImageBlob, prepareForUpload } from "../image/processing.js";
+import { extFromMime, formatForPath, isAnimated } from "../image/formats.js";
+import { fetchImageBlob } from "../image/processing.js";
 import { fileNameFromUrl, serverPath, withExtension } from "../image/urls.js";
 import { getSetting, SETTINGS } from "../settings.js";
+import { Uploads } from "../uploads/uploads.js";
+import { forEachWindow, isElement } from "../windows.js";
 import { Sharing } from "./sharing.js";
-import { Uploads } from "./uploads.js";
+import { planTransfer, readTransfer } from "./transfer.js";
 
 /** Elements that accept dropped images: the chat log (sidebar, popout or notifications) and the chat input. */
 const DROP_ZONES = ".chat-scroll, #chat-notifications, #chat-message";
@@ -19,6 +21,9 @@ const ORIGINAL_FETCH_TIMEOUT_MS = 8000;
 /** The drop hint element and the zone it covers, while a drag is over a drop zone. */
 const overlay = { element: null, zone: null };
 
+/** Whether the current drag started inside Foundry, e.g. an item from a sheet. */
+let internalDrag = false;
+
 /**
  * Sharing images by pasting them anywhere outside text fields, or into the chat input, and by
  * dropping them on the chat. Listeners are always installed; the role, paste and drag & drop
@@ -26,85 +31,85 @@ const overlay = { element: null, zone: null };
  */
 export const PasteDrop = {
     init() {
-        // Capture phase, so the chat input's editor does not insert the image first
-        window.addEventListener("paste", (event) => handleTransfer(event, event.clipboardData), { capture: true });
-        document.addEventListener("drop", (event) => {
-            hideOverlay();
-            if (dropZoneFor(event)) handleTransfer(event, event.dataTransfer);
-        }, { capture: true });
-
-        // dragover fires every few milliseconds during any drag, including token and item drags on
-        // the canvas — keep it cheap: type check first, DOM work only when the zone changes.
-        document.addEventListener("dragover", (event) => {
-            const zone = isExternalDrag(event) ? dropZoneFor(event) : null;
-            if (zone) showOverlay(zone);
-            else hideOverlay();
-        });
-        document.addEventListener("dragleave", (event) => {
-            if (!overlay.element) return;
-            // relatedTarget is null when the pointer leaves the window
-            if (!(event.relatedTarget instanceof Element) || !event.relatedTarget.closest(DROP_ZONES)) hideOverlay();
-        });
+        forEachWindow(addListeners);
     }
 };
+
+/** @param {Window} win */
+function addListeners(win) {
+    // Capture phase, so the chat input's editor does not insert the image first
+    win.addEventListener("paste", (event) => handleTransfer(event, event.clipboardData, win), { capture: true });
+    win.document.addEventListener("drop", (event) => {
+        internalDrag = false;
+        hideOverlay();
+        if (dropZoneFor(event)) handleTransfer(event, event.dataTransfer, win);
+    }, { capture: true });
+
+    // The drop hint must not appear for Foundry's own drags. A drag's data can't be read before the drop,
+    // so remember where it started. pointerdown covers a missing dragend (its element was removed).
+    win.document.addEventListener("dragstart", () => { internalDrag = true; }, { capture: true });
+    for (const type of ["dragend", "pointerdown"]) {
+        win.document.addEventListener(type, () => { internalDrag = false; }, { capture: true });
+    }
+
+    // dragover fires every few milliseconds during any drag, including token and item drags on
+    // the canvas — keep it cheap: type check first, DOM work only when the zone changes.
+    win.document.addEventListener("dragover", (event) => {
+        const zone = !internalDrag && isExternalDrag(event) ? dropZoneFor(event) : null;
+        if (zone) showOverlay(zone);
+        else hideOverlay();
+    });
+    win.document.addEventListener("dragleave", (event) => {
+        if (!overlay.element) return;
+        // relatedTarget is null when the pointer leaves the window
+        if (!isElement(event.relatedTarget) || !event.relatedTarget.closest(DROP_ZONES)) hideOverlay();
+    });
+}
 
 /* -------------------------------------------- */
 /*  Paste & Drop Handling                       */
 /* -------------------------------------------- */
 
 /**
- * @typedef {object} TransferContents
- * @property {File|null} file          An image file, if the transfer holds a readable one
- * @property {boolean} hasImageItem    The transfer announced an image, even if it could not be read
- * @property {string|null} htmlUrl     The src of the first <img> in pasted/dropped HTML
- * @property {string|null} plainUrl    Plain text that is a single image URL
- * @property {boolean} localPath       Plain text that is a path on the user's computer
- */
-
-/**
  * @param {ClipboardEvent|DragEvent} event
  * @param {DataTransfer|null} dt
+ * @param {Window} view  The window the event happened in
  */
-async function handleTransfer(event, dt) {
+async function handleTransfer(event, dt, view) {
     if (!dt || !canUserShare()) return;
-    const target = event.target instanceof Element ? event.target : null;
+    const isPaste = event.type === "paste";
+    const target = isElement(event.target) ? event.target : null;
     // Drops only get here from a chat drop zone; pastes count as chat when aimed at the chat input
-    const chatTarget = event.type === "drop" || !!target?.closest("#chat-message");
+    const chatTarget = !isPaste || !!target?.closest("#chat-message");
     if (!chatTarget && target?.closest(EDITABLE)) return;
     // Users who leave canvas pastes to another module (e.g. to create tiles) can limit pasting to the chat input
-    if (event.type === "paste") {
+    if (isPaste) {
         const mode = getSetting(SETTINGS.PASTE_MODE);
         if (mode === "off" || (mode === "chat" && !chatTarget)) return;
     }
 
     const contents = readTransfer(dt, chatTarget);
-    log.debug(`${event.type} received:`, contents);
+    const plan = planTransfer(contents, { isPaste, chatTarget });
+    log.debug(`${event.type} received:`, contents, plan);
     if (contents.localPath && chatTarget) ui.notifications.warn(localize("Notifications.LocalFile"));
 
-    // Image URLs are only taken from the chat; elsewhere pasted text stays text
-    const url = !contents.file && chatTarget ? contents.htmlUrl ?? contents.plainUrl : null;
-    // Decide synchronously: once the handler awaits, the browser has already inserted the pasted content.
-    // Outside the chat input nothing is inserted, so an announced image is always worth intercepting.
-    if (!contents.file && !url && !contents.hasImageItem) return;
+    // Decide synchronously: once the handler awaits, the browser has already inserted the pasted content
+    if (!plan) return;
     event.preventDefault();
     event.stopImmediatePropagation();
 
-    // Images already on this server (e.g. copied or dragged from a journal) are shared by their
+    // Images already on this server (e.g. copied from a journal) are shared by their
     // path — no download, no duplicate upload, no upload permission needed.
-    const existing = [url, contents.htmlUrl].map((u) => serverPath(u)).find(Boolean);
-    if (existing) return Sharing.shareNewImage({ url: existing });
+    const existing = [plan.url, contents.htmlUrl].map((u) => serverPath(u)).find(Boolean);
+    if (existing) return Sharing.shareNewImage({ url: existing }, view);
     if (!Uploads.canUpload) return ui.notifications.warn(localize("Notifications.NoUploadPermission"));
-    // A paste that announced an image which could not be read (the Chrome/Windows ghost file) tries
-    // the clipboard first: the copied HTML's URL often can't be downloaded, because it needs a
-    // login or the site blocks cross-origin requests (e.g. images copied from Notion).
-    const tryClipboardFirst = event.type === "paste" && contents.hasImageItem;
-    if (url && !tryClipboardFirst) return Sharing.shareNewImage({ url });
+    if (plan.url && !plan.tryClipboard) return Sharing.shareNewImage({ url: plan.url }, view);
 
     const stopNotice = startBusyNotice();
     try {
-        const file = await resolveFile(event, contents);
-        if (file) return await Sharing.shareNewImage({ file });
-        if (url) return await Sharing.shareNewImage({ url });
+        const file = await resolveFile(contents, plan, view);
+        if (file) return await Sharing.shareNewImage({ file }, view);
+        if (plan.url) return await Sharing.shareNewImage({ url: plan.url }, view);
         ui.notifications.warn(localize("Notifications.PasteFailed"));
     } catch (err) {
         log.error("Could not process the pasted or dropped image:", err);
@@ -115,65 +120,18 @@ async function handleTransfer(event, dt) {
 }
 
 /**
- * Read what a paste or drop contains. Synchronous, since DataTransfer contents are only
- * available while the event is being dispatched.
- * @param {DataTransfer} dt
- * @param {boolean} chatTarget
- * @returns {TransferContents}
- */
-function readTransfer(dt, chatTarget) {
-    const contents = { file: null, hasImageItem: false, htmlUrl: null, plainUrl: null, localPath: false };
-
-    for (const item of dt.items ?? []) {
-        if (item.kind !== "file" || !item.type.startsWith("image/")) continue;
-        contents.hasImageItem = true;
-        const file = item.getAsFile();
-        // Chrome on Windows can return an empty "ghost" file when it fails to turn the copied
-        // image into clipboard data; ignore it so the other sources are tried
-        if (file?.size) {
-            contents.file = file;
-            break;
-        }
-    }
-    if (!contents.file) {
-        const file = Array.from(dt.files ?? []).find((f) => f.type.startsWith("image/") && f.size);
-        if (file) {
-            contents.file = file;
-            contents.hasImageItem = true;
-        }
-    }
-
-    // The HTML's image is the original when the clipboard only holds a rasterized copy, and shows
-    // whether the image is already on this server. Only parsed when it can be used, since pasted
-    // HTML can be large (e.g. from Word).
-    const html = (contents.file || chatTarget) ? dt.getData("text/html") : "";
-    if (html?.includes("<img")) {
-        // The raw attribute, not .src: a relative src (as some web apps put on the clipboard) would
-        // resolve against Foundry's address and be mistaken for an image on this server.
-        const src = new DOMParser().parseFromString(html, "text/html").querySelector("img[src]")?.getAttribute("src")?.trim();
-        if (src && /^https?:\/\//i.test(src)) contents.htmlUrl = src;
-    }
-
-    if (!contents.file && !contents.htmlUrl) {
-        const plain = dt.getData("text/plain")?.trim() ?? "";
-        if (isImageUrl(plain)) contents.plainUrl = plain;
-        contents.localPath = /^file:|^[a-z]:\\/i.test(plain);
-    }
-    return contents;
-}
-
-/**
- * Turn a paste or drop into a file ready for upload.
- * @param {ClipboardEvent|DragEvent} event
- * @param {TransferContents} contents
+ * Get the image file of a paste or drop.
+ * @param {import("./transfer.js").TransferContents} contents
+ * @param {{tryClipboard: boolean}} plan
+ * @param {Window} view
  * @returns {Promise<File|null>}
  */
-async function resolveFile(event, contents) {
+async function resolveFile(contents, plan, view) {
     let file = contents.file;
     // A paste that announced an image which could not be read synchronously (e.g. the Chrome
     // ghost file): ask the Async Clipboard API. Not done otherwise, since reading the clipboard
     // can trigger a permission prompt and pick up unrelated data.
-    if (!file && event.type === "paste" && contents.hasImageItem) file = await readClipboardImage();
+    if (plan.tryClipboard) file = await readClipboardImage(view);
     if (!file) return null;
 
     // Copy the bytes into memory first. Clipboard-backed files can become unreadable later on
@@ -189,17 +147,17 @@ async function resolveFile(event, contents) {
     // "Copy Image" in browsers puts a static PNG (the first frame) on the clipboard. If the
     // copied HTML points at an animated original, use that instead.
     if (file.type === "image/png" && contents.htmlUrl) {
-        const original = await fetchAnimatedOriginal(contents.htmlUrl);
-        if (original) return prepareForUpload(original, { animated: true });
+        return await fetchAnimatedOriginal(contents.htmlUrl) ?? file;
     }
-    return prepareForUpload(file);
+    return file;
 }
 
 /**
- * Read an image from the system clipboard through the Async Clipboard API.
+ * Read an image from the system clipboard through the Async Clipboard API, which needs the focused window.
+ * @param {Window} view
  * @returns {Promise<File|null>}
  */
-async function readClipboardImage() {
+async function readClipboardImage({ navigator }) {
     try {
         if (!navigator.clipboard?.read) return null;
         const permission = await navigator.permissions?.query({ name: "clipboard-read" }).catch(() => null);
@@ -226,7 +184,7 @@ async function fetchAnimatedOriginal(url) {
     // Skip the download for formats that can never be animated
     if (formatForPath(name)?.animated === false) return null;
     try {
-        const blob = await fetchImageBlob(url, { signal: AbortSignal.timeout(ORIGINAL_FETCH_TIMEOUT_MS), allowRasterize: false });
+        const blob = await fetchImageBlob(url, { timeout: ORIGINAL_FETCH_TIMEOUT_MS, allowRasterize: false });
         if (!(await isAnimated(blob))) return null;
         log.debug("Using the animated original instead of the clipboard's still image:", { url, type: blob.type, size: blob.size });
         return new File([blob], withExtension(name, extFromMime(blob.type)), { type: blob.type });
@@ -261,14 +219,13 @@ function startBusyNotice() {
  * @returns {Element|null}  The chat drop zone under the pointer, if dropping is allowed
  */
 function dropZoneFor(event) {
-    if (!(event.target instanceof Element)) return null;
+    if (!isElement(event.target)) return null;
     if (!canUserShare() || !getSetting(SETTINGS.ENABLE_DRAG_DROP)) return null;
     return event.target.closest(DROP_ZONES);
 }
 
 /**
- * Whether a drag carries external content (files, images dragged from web pages). Foundry
- * document drags carry text/plain JSON only.
+ * Whether a drag carries files or an image dragged from a web page.
  * @param {DragEvent} event
  * @returns {boolean}
  */
@@ -284,12 +241,11 @@ function isExternalDrag(event) {
  */
 function showOverlay(zone) {
     if (overlay.zone === zone) return;
-    if (!overlay.element) {
-        overlay.element = document.createElement("div");
-        overlay.element.className = `${MODULE_ID}-drop-overlay`;
-        overlay.element.textContent = localize("Notifications.DropHint");
-        document.body.append(overlay.element);
-    }
+    hideOverlay();
+    overlay.element = zone.ownerDocument.createElement("div");
+    overlay.element.className = `${MODULE_ID}-drop-overlay`;
+    overlay.element.textContent = localize("Notifications.DropHint");
+    zone.ownerDocument.body.append(overlay.element);
     overlay.zone = zone;
     const { top, left, width, height } = zone.getBoundingClientRect();
     Object.assign(overlay.element.style, { top: `${top}px`, left: `${left}px`, width: `${width}px`, height: `${height}px` });

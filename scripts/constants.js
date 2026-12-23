@@ -25,6 +25,8 @@ export const HOOKS = {
  * - relay:     accepted by the GM upload relay. SVG is not: it is a document format that can carry
  *              scripts, and the relay uploads for users who were not trusted with uploads themselves.
  * - embed:     image URLs with this extension typed into chat are embedded as images
+ * - convert:   must be converted before uploading, since Foundry refuses it or browsers can't show it
+ * - vector:    never converted, since that would lose its sharpness
  */
 export const IMAGE_FORMATS = [
     { mime: "image/png", ext: ["png", "apng"], animated: true, relay: true, embed: true },
@@ -33,9 +35,9 @@ export const IMAGE_FORMATS = [
     { mime: "image/webp", ext: ["webp"], animated: true, relay: true, embed: true },
     { mime: "image/avif", ext: ["avif"], animated: true, relay: true, embed: true },
     { mime: "image/bmp", ext: ["bmp"], animated: false, relay: true, embed: false },
-    { mime: "image/svg+xml", ext: ["svg"], animated: false, relay: false, embed: true },
-    { mime: "image/tiff", ext: ["tif", "tiff"], animated: false, relay: false, embed: false },
-    { mime: "image/x-icon", ext: ["ico"], animated: false, relay: false, embed: false }
+    { mime: "image/svg+xml", ext: ["svg"], animated: false, relay: false, embed: true, vector: true },
+    { mime: "image/tiff", ext: ["tiff", "tif"], animated: false, relay: false, embed: false, convert: true },
+    { mime: "image/x-icon", ext: ["ico"], animated: false, relay: false, embed: false, convert: true }
 ];
 
 /** Default upload folder name, inside the world folder. */
